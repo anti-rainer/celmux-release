@@ -1,0 +1,105 @@
+name: Diagnose published Windows 1.2.6
+
+on:
+  push:
+    branches: [ci/win126-startup-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        renderer: [default, software]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 7
+    steps:
+      - name: Run the exact published installer payload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RENDERER: ${{ matrix.renderer }}
+          QT_LOGGING_TO_CONSOLE: '1'
+          QT_DEBUG_PLUGINS: '1'
+          QML_IMPORT_TRACE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $since = Get-Date
+          $root = Join-Path $env:RUNNER_TEMP 'win126-probe'
+          $report = Join-Path $env:GITHUB_WORKSPACE 'startup-report'
+          New-Item -ItemType Directory -Force $root, $report | Out-Null
+          gh release download 1.2.6 --repo anti-rainer/celmux-release --pattern celmux_win_amd64_desktop.exe --pattern SHA256SUMS.txt --dir $root
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $installer = Join-Path $root 'celmux_win_amd64_desktop.exe'
+          $actual = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          $expected = '0878df1e8d9c8bc8de4cae35e7fcfbf5925b844ef959f743e64d5a413eadbff7'
+          if ($actual -ne $expected) { throw "Published installer hash mismatch: $actual" }
+          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+          if (-not (Test-Path $sevenZip)) { $sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source }
+          $payload = Join-Path $root 'payload'
+          & $sevenZip x -y "-o$payload" $installer *> (Join-Path $report 'extract.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $exe = Join-Path $payload 'celmux-desktop-qt.exe'
+          if (-not (Test-Path $exe)) { throw 'Desktop executable absent from installer payload' }
+          if ($env:RENDERER -eq 'software') { $env:QT_QUICK_BACKEND = 'software' }
+          Remove-Item Env:QT_PLUGIN_PATH, Env:QML_IMPORT_PATH, Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"
+          $metadata = [ordered]@{
+            installer_sha256 = $actual
+            renderer = $env:RENDERER
+            os = [Environment]::OSVersion.VersionString
+            qt_core = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $payload 'Qt6Core.dll')).FileVersion
+            icuuc_system = Test-Path "$env:SystemRoot\System32\icuuc.dll"
+            qwindows_bundled = Test-Path (Join-Path $payload 'platforms\qwindows.dll')
+          }
+          $metadata | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $report 'metadata.json')
+          Get-ChildItem $payload -Recurse -File | ForEach-Object { $_.FullName.Substring($payload.Length + 1) } | Set-Content (Join-Path $report 'payload-files.txt')
+          $script:results = [Collections.Generic.List[object]]::new()
+          function Invoke-Probe([string]$Name, [string[]]$ArgumentList, [int]$TimeoutMs = 30000) {
+            $out = Join-Path $report "$Name.stdout.log"
+            $err = Join-Path $report "$Name.stderr.log"
+            $p = Start-Process -FilePath $exe -ArgumentList $ArgumentList -WorkingDirectory $payload -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            $finished = $p.WaitForExit($TimeoutMs)
+            if (-not $finished) { $p.Kill($true); $p.WaitForExit() }
+            $p.Refresh()
+            $entry = [ordered]@{ name = $Name; timed_out = -not $finished; exit_code = $p.ExitCode }
+            $script:results.Add($entry)
+            Write-Output ($entry | ConvertTo-Json -Compress)
+            return $entry
+          }
+          $null = Invoke-Probe 'version' @('--version') 15000
+          $null = Invoke-Probe 'window-smoke' @('--fixture', '--no-discovery', '--window-smoke-test') 35000
+          $null = Invoke-Probe 'device-page' @('--fixture', '--no-discovery', '--device-ui-smoke-test') 35000
+          $instance = 'win126-probe'
+          $primary = $null
+          try {
+            $primary = Start-Process -FilePath $exe -ArgumentList @('--fixture', '--no-discovery', '--instance', $instance) -WorkingDirectory $payload -PassThru -RedirectStandardOutput (Join-Path $report 'primary.stdout.log') -RedirectStandardError (Join-Path $report 'primary.stderr.log')
+            $earlyExit = $primary.WaitForExit(8000)
+            $primary.Refresh()
+            $visible = -not $earlyExit -and $primary.MainWindowHandle -ne [IntPtr]::Zero
+            $script:results.Add([ordered]@{ name = 'normal-launch'; exited_early = $earlyExit; window_handle_present = $visible; exit_code = if ($earlyExit) { $primary.ExitCode } else { $null } })
+            $null = Invoke-Probe 'window-status' @('--instance', $instance, '--window-status') 15000
+            if (-not $earlyExit) {
+              $null = Invoke-Probe 'quit' @('--instance', $instance, '--quit') 25000
+              $null = $primary.WaitForExit(5000)
+            }
+          } finally {
+            if ($null -ne $primary -and -not $primary.HasExited) { $primary.Kill($true); $primary.WaitForExit() }
+            $script:results | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 (Join-Path $report 'results.json')
+          }
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since; Id = 1000, 1001 } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'celmux-desktop-qt|Qt6Core|Qt6Quick|qwindows' } | Select-Object TimeCreated, Id, ProviderName, Message | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $report 'crash-events.json')
+          Get-Content (Join-Path $report 'metadata.json')
+          Get-Content (Join-Path $report 'results.json')
+          $bad = @($script:results | Where-Object { ($_.name -ne 'normal-launch' -and ($_.timed_out -or $_.exit_code -ne 0)) -or ($_.name -eq 'normal-launch' -and -not $_.window_handle_present) })
+          if ($bad.Count -gt 0) { throw "Published startup checks failed: $($bad.name -join ', ')" }
+      - name: Preserve startup evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win126-startup-${{ matrix.os }}-${{ matrix.renderer }}
+          path: startup-report/
+          if-no-files-found: error
+          retention-days: 3
