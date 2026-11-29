@@ -208,7 +208,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Qt shell build failed' }
           $redist = Get-ChildItem -LiteralPath $env:VCToolsRedistDir -Directory -Recurse | Where-Object Name -eq 'Microsoft.VC143.CRT' | Where-Object FullName -match '[\\/]x64[\\/]' | Select-Object -First 1
           if (-not $redist) { throw 'MSVC x64 redistributable absent' }
-          & packaging/desktop/qt/build-windows.ps1 -Binary target/x86_64-pc-windows-msvc/release/celmux-desktop-qt.exe -BackendBinary dist/backend/celmux-desktop-host.exe -QtBin C:/Qt/6.12.0/msvc2022_64/bin -MsvcRuntimeDirectory $redist.FullName -QtLicenseDirectory C:/Qt/6.12.0/Licenses -Version '1.2.6'
+          try {
+            & packaging/desktop/qt/build-windows.ps1 -Binary target/x86_64-pc-windows-msvc/release/celmux-desktop-qt.exe -BackendBinary dist/backend/celmux-desktop-host.exe -QtBin C:/Qt/6.12.0/msvc2022_64/bin -MsvcRuntimeDirectory $redist.FullName -QtLicenseDirectory C:/Qt/6.12.0/Licenses -Version '1.2.6'
+          } catch {
+            Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'celmux-qt-desktop-*' | ForEach-Object {
+              $diagnostic = Join-Path $_.FullName '.startup-check-error.txt'
+              if (Test-Path -LiteralPath $diagnostic) {
+                $stream = [IO.File]::Open($diagnostic, 'Open', 'Read', 'ReadWrite')
+                $reader = [IO.StreamReader]::new($stream)
+                try { Write-Output $reader.ReadToEnd() } finally { $reader.Dispose() }
+              }
+            }
+            throw
+          }
           if ($LASTEXITCODE -ne 0) { throw 'Qt packaging/startup gate failed' }
           New-Item -ItemType Directory ../candidate | Out-Null
           Copy-Item dist/celmux-desktop_win_amd64_setup.exe ../candidate/celmux-win126-startup-candidate.exe
