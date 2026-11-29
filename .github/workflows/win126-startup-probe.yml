@@ -1,14 +1,227 @@
-name: Diagnose published Windows 1.2.6
-
+name: Verify Windows 1.2.6 startup fix
 on:
   push:
     branches: [ci/win126-startup-probe]
-
 permissions:
   contents: read
-
 jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CELMUX_BUILD_TAG: '1.2.6'
+      QT_VERSION_MAJOR: '6'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: anti-rainer/celmux
+          ref: 5f2656333e89826c9c8b851a98909bea1509e17b
+          token: ${{ secrets.CELMUX_PAT }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install the release Qt SDK
+        shell: pwsh
+        working-directory: source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python -m pip install aqtinstall==3.3.0
+          if ($LASTEXITCODE -ne 0) { throw 'aqtinstall installation failed' }
+          python scripts/install-qt-sdk.py install-qt windows desktop 6.12.0 win64_msvc2022_64 -O C:/Qt --archives qtbase qtdeclarative qtsvg qttools qttranslations
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK installation failed' }
+          python scripts/collect-qt-licenses.py 6.12.0 C:/Qt/6.12.0/Licenses
+          if ($LASTEXITCODE -ne 0) { throw 'Qt license collection failed' }
+          'QMAKE=C:/Qt/6.12.0/msvc2022_64/bin/qmake.exe' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Import MSVC and installer tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installation = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $installation) { throw 'Visual Studio C++ tools absent' }
+          $vcvars = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+          cmd /d /s /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
+          }
+          choco install nsis --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+      - name: Regress the production startup gate on real processes
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageScript = Join-Path $PWD 'packaging/desktop/qt/build-windows.ps1'
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [Management.Automation.Language.Parser]::ParseFile($packageScript, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          $text = [IO.File]::ReadAllText($packageScript)
+          $start = $text.IndexOf('    $startupEnvironment = @{}')
+          $end = $text.IndexOf('    Remove-Item -LiteralPath $startupOutput, $startupError', $start)
+          if ($start -lt 0 -or $end -le $start) { throw 'Cannot locate the production startup gate' }
+          $gate = $text.Substring($start, $end - $start)
+          $timeout = @(([scriptblock]::Create($gate)).Ast.FindAll({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text.StartsWith('if (-not $startupProcess.WaitForExit(60000))') }, $true))
+          if ($timeout.Count -ne 1) { throw 'Expected one production 60-second startup deadline' }
+          $oldTimeout = @'
+          if (-not $startupProcess.WaitForExit(60000)) {
+              & "$env:SystemRoot\System32\taskkill.exe" /PID $startupProcess.Id /T /F | Out-Null
+              throw 'The deployed Qt window startup check timed out.'
+          }
+          '@
+          # The negative control restores the former timeout behavior in memory only.
+          # Only the deadline is accelerated; every process and cleanup is real Windows IO.
+          $redGate = $gate.Replace($timeout[0].Extent.Text, $oldTimeout).Replace('WaitForExit(60000)', 'WaitForExit(1000)')
+          $greenGate = $gate.Replace('WaitForExit(60000)', 'WaitForExit(1000)')
+          $outer = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })[-1]
+          $cleanup = $outer.Finally.Extent.Text
+          $cleanup = $cleanup.Substring(1, $cleanup.Length - 2)
+          $root = Join-Path $env:RUNNER_TEMP 'celmux-startup-gate-probe'
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          $probeSource = Join-Path $root 'probe.c'
+          @'
+          #define _CRT_SECURE_NO_WARNINGS
+          #include <windows.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          int main(int argc, char **argv) {
+              if (argc == 2 && strcmp(argv[1], "--child") == 0) { Sleep(120000); return 0; }
+              if (argc != 4 || strcmp(argv[1], "--fixture") || strcmp(argv[2], "--no-discovery") || strcmp(argv[3], "--window-smoke-test")) return 91;
+              fprintf(stderr, "STARTUP_PROBE_MARKER\n"); fflush(stderr);
+              const char *mode = getenv("CELMUX_STARTUP_PROBE_MODE");
+              DWORD childPid = 0;
+              if (mode && strcmp(mode, "hang") == 0) {
+                  char executable[4096], command[8192];
+                  STARTUPINFOA si = {0}; PROCESS_INFORMATION pi = {0}; si.cb = sizeof(si);
+                  if (!GetModuleFileNameA(NULL, executable, sizeof(executable))) return 92;
+                  snprintf(command, sizeof(command), "\"%s\" --child", executable);
+                  if (!CreateProcessA(NULL, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return 93;
+                  childPid = pi.dwProcessId; CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+              }
+              const char *pidPath = getenv("CELMUX_STARTUP_PROBE_PIDS");
+              FILE *f = pidPath ? fopen(pidPath, "w") : NULL;
+              if (!f) return 94;
+              fprintf(f, "%lu %lu\n", (unsigned long)GetCurrentProcessId(), (unsigned long)childPid); fclose(f);
+              if (mode && strcmp(mode, "hang") == 0) Sleep(120000);
+              return mode && strcmp(mode, "fail") == 0 ? 23 : 0;
+          }
+          '@ | Set-Content -LiteralPath $probeSource -Encoding ascii
+          $probeExe = Join-Path $root 'probe.exe'
+          Push-Location $root
+          try {
+              & cl.exe /nologo /W3 /MT $probeSource "/Fe:$probeExe"
+              if ($LASTEXITCODE -ne 0) { throw 'Native process probe did not compile' }
+          } finally { Pop-Location }
+          $environmentNames = @('PATH', 'QT_PLUGIN_PATH', 'QT_QPA_PLATFORM_PLUGIN_PATH', 'QML_IMPORT_PATH', 'QML2_IMPORT_PATH', 'QT_QPA_PLATFORM', 'QT_QUICK_BACKEND')
+          $results = [Collections.Generic.List[object]]::new()
+          function Invoke-GateProbe([string]$CaseName, [string]$Mode, [string]$GateBody, [bool]$CleanupFailure = $false) {
+              $saved = @{}
+              foreach ($name in $environmentNames) {
+                  $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+                  [Environment]::SetEnvironmentVariable($name, "sentinel-$name", 'Process')
+              }
+              $stage = Join-Path $root $CaseName
+              New-Item -ItemType Directory -Path $stage -Force | Out-Null
+              $executable = $probeExe
+              $originalPath = $env:PATH
+              $startupTimeoutError = $null
+              $pidFile = Join-Path $root "$CaseName.pids"
+              $env:CELMUX_STARTUP_PROBE_MODE = $Mode
+              $env:CELMUX_STARTUP_PROBE_PIDS = $pidFile
+              $message = ''
+              $timer = [Diagnostics.Stopwatch]::StartNew()
+              $remaining = @()
+              $restored = $false
+              try {
+                  try {
+                      try { . ([scriptblock]::Create($GateBody)) }
+                      finally {
+                          if ($CleanupFailure) {
+                              # Inject only the staging deletion failure, not process behavior.
+                              function Remove-Item { param($LiteralPath, [switch]$Recurse, [switch]$Force) throw 'INJECTED_STAGING_DELETE_FAILURE' }
+                          }
+                          . ([scriptblock]::Create($cleanup))
+                      }
+                  } catch { $message = $_.Exception.Message }
+                  $timer.Stop()
+                  $restored = @($environmentNames | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Process') -cne "sentinel-$_" }).Count -eq 0
+                  if (-not (Test-Path -LiteralPath $pidFile)) { throw "Probe process never reached its behavior: $CaseName" }
+                  $processIds = @(([IO.File]::ReadAllText($pidFile).Trim() -split '\s+') | ForEach-Object { [int]$_ } | Where-Object { $_ -gt 0 })
+                  $remaining = @($processIds | Where-Object { $p = Get-Process -Id $_ -ErrorAction SilentlyContinue; $null -ne $p -and -not $p.HasExited })
+                  if (-not $restored -or $remaining.Count -or $timer.ElapsedMilliseconds -gt 15000) { throw "Probe cleanup/environment/deadline failed: $CaseName" }
+                  if ($Mode -eq 'success' -and $message) { throw "Success was rejected: $message" }
+                  if ($Mode -eq 'fail' -and ($message -notmatch 'exit 23' -or $message -notmatch 'STARTUP_PROBE_MARKER')) { throw 'Nonzero exit lost its diagnostic' }
+                  if ($Mode -eq 'hang' -and $message -notmatch 'timed out') { throw 'Hang did not reach the timeout branch' }
+                  if ($CaseName -eq 'red-timeout' -and $message -match 'STARTUP_PROBE_MARKER') { throw 'Negative control failed to reproduce lost stderr' }
+                  if ($CaseName -like 'green-timeout*' -and $message -notmatch 'STARTUP_PROBE_MARKER') { throw 'Timeout lost its diagnostic' }
+                  if ($CleanupFailure -and ($message -notmatch 'INJECTED_STAGING_DELETE_FAILURE' -or $message -notmatch 'Staging cleanup also failed')) { throw 'Staging deletion obscured the original timeout' }
+                  $results.Add([ordered]@{ name = $CaseName; mode = $Mode; elapsed_ms = $timer.ElapsedMilliseconds; environment_restored = $restored; remaining_processes = $remaining.Count; diagnostic_preserved = ($message -match 'STARTUP_PROBE_MARKER'); staging_failure_injected = $CleanupFailure; passed = $true })
+              } finally {
+                  foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+                  [Environment]::SetEnvironmentVariable('CELMUX_STARTUP_PROBE_MODE', $null, 'Process')
+                  [Environment]::SetEnvironmentVariable('CELMUX_STARTUP_PROBE_PIDS', $null, 'Process')
+                  foreach ($processId in $remaining) { Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue }
+                  Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
+          Invoke-GateProbe 'red-timeout' 'hang' $redGate
+          Invoke-GateProbe 'green-success' 'success' $greenGate
+          Invoke-GateProbe 'green-nonzero' 'fail' $greenGate
+          Invoke-GateProbe 'green-timeout' 'hang' $greenGate
+          Invoke-GateProbe 'green-timeout-staging-failure' 'hang' $greenGate $true
+          $results | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'gate-probe-results.json')
+          $results | ConvertTo-Json -Depth 5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: win126-startup-gate-results
+          path: gate-probe-results.json
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Retrieve the unchanged 1.2.6 runtime host
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP 'official-126'
+          New-Item -ItemType Directory $download | Out-Null
+          gh release download 1.2.6 --repo anti-rainer/celmux-release --pattern celmux_win_amd64_desktop.exe --dir $download
+          if ($LASTEXITCODE -ne 0) { throw 'Official installer download failed' }
+          $installer = Join-Path $download 'celmux_win_amd64_desktop.exe'
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '0878df1e8d9c8bc8de4cae35e7fcfbf5925b844ef959f743e64d5a413eadbff7') { throw 'Official installer changed' }
+          & 'C:\Program Files\7-Zip\7z.exe' x -y "-o$download/payload" $installer | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Official extraction failed' }
+          New-Item -ItemType Directory source/dist/backend -Force | Out-Null
+          Copy-Item "$download/payload/celmux-desktop-host.exe" source/dist/backend/celmux-desktop-host.exe
+      - name: Build and package the isolated UI fix
+        shell: pwsh
+        working-directory: source
+        env:
+          QT_LOGGING_TO_CONSOLE: '1'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust target installation failed' }
+          cargo build -p celmux-desktop-qt --bin celmux-desktop-qt --features qt --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Qt shell build failed' }
+          $redist = Get-ChildItem -LiteralPath $env:VCToolsRedistDir -Directory -Recurse | Where-Object Name -eq 'Microsoft.VC143.CRT' | Where-Object FullName -match '[\\/]x64[\\/]' | Select-Object -First 1
+          if (-not $redist) { throw 'MSVC x64 redistributable absent' }
+          & packaging/desktop/qt/build-windows.ps1 -Binary target/x86_64-pc-windows-msvc/release/celmux-desktop-qt.exe -BackendBinary dist/backend/celmux-desktop-host.exe -QtBin C:/Qt/6.12.0/msvc2022_64/bin -MsvcRuntimeDirectory $redist.FullName -QtLicenseDirectory C:/Qt/6.12.0/Licenses -Version '1.2.6'
+          if ($LASTEXITCODE -ne 0) { throw 'Qt packaging/startup gate failed' }
+          New-Item -ItemType Directory ../candidate | Out-Null
+          Copy-Item dist/celmux-desktop_win_amd64_setup.exe ../candidate/celmux-win126-startup-candidate.exe
+          $hash = (Get-FileHash ../candidate/celmux-win126-startup-candidate.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  celmux-win126-startup-candidate.exe" | Set-Content ../candidate/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: win126-startup-candidate
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 3
   startup:
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -17,89 +230,66 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 7
     steps:
-      - name: Run the exact published installer payload
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: win126-startup-candidate
+          path: candidate
+      - name: Exercise the installer on a clean Windows host
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
           RENDERER: ${{ matrix.renderer }}
           QT_LOGGING_TO_CONSOLE: '1'
-          QT_DEBUG_PLUGINS: '1'
-          QML_IMPORT_TRACE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          $since = Get-Date
-          $root = Join-Path $env:RUNNER_TEMP 'win126-probe'
           $report = Join-Path $env:GITHUB_WORKSPACE 'startup-report'
-          New-Item -ItemType Directory -Force $root, $report | Out-Null
-          gh release download 1.2.6 --repo anti-rainer/celmux-release --pattern celmux_win_amd64_desktop.exe --pattern SHA256SUMS.txt --dir $root
-          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
-          $installer = Join-Path $root 'celmux_win_amd64_desktop.exe'
-          $actual = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
-          $expected = '0878df1e8d9c8bc8de4cae35e7fcfbf5925b844ef959f743e64d5a413eadbff7'
-          if ($actual -ne $expected) { throw "Published installer hash mismatch: $actual" }
-          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
-          if (-not (Test-Path $sevenZip)) { $sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source }
-          $payload = Join-Path $root 'payload'
-          & $sevenZip x -y "-o$payload" $installer *> (Join-Path $report 'extract.log')
-          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $payload = Join-Path $env:RUNNER_TEMP 'candidate-payload'
+          New-Item -ItemType Directory $report | Out-Null
+          $installer = (Resolve-Path candidate/celmux-win126-startup-candidate.exe).Path
+          $actual = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = ((Get-Content candidate/SHA256SUMS.txt -Raw).Trim() -split '\s+')[0]
+          if ($actual -ne $expected) { throw 'Candidate hash mismatch' }
+          & 'C:\Program Files\7-Zip\7z.exe' x -y "-o$payload" $installer | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate extraction failed' }
           $exe = Join-Path $payload 'celmux-desktop-qt.exe'
-          if (-not (Test-Path $exe)) { throw 'Desktop executable absent from installer payload' }
           if ($env:RENDERER -eq 'software') { $env:QT_QUICK_BACKEND = 'software' }
-          Remove-Item Env:QT_PLUGIN_PATH, Env:QML_IMPORT_PATH, Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"
-          $metadata = [ordered]@{
-            installer_sha256 = $actual
-            renderer = $env:RENDERER
-            os = [Environment]::OSVersion.VersionString
-            qt_core = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $payload 'Qt6Core.dll')).FileVersion
-            icuuc_system = Test-Path "$env:SystemRoot\System32\icuuc.dll"
-            qwindows_bundled = Test-Path (Join-Path $payload 'platforms\qwindows.dll')
-          }
-          $metadata | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $report 'metadata.json')
-          Get-ChildItem $payload -Recurse -File | ForEach-Object { $_.FullName.Substring($payload.Length + 1) } | Set-Content (Join-Path $report 'payload-files.txt')
+          Remove-Item Env:QT_PLUGIN_PATH, Env:QT_QPA_PLATFORM_PLUGIN_PATH, Env:QML_IMPORT_PATH, Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          [ordered]@{ installer_sha256 = $actual; renderer = $env:RENDERER; os = [Environment]::OSVersion.VersionString; qt_core = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $payload 'Qt6Core.dll')).FileVersion; icuuc_system = (Test-Path "$env:SystemRoot\System32\icuuc.dll"); qwindows_bundled = (Test-Path (Join-Path $payload 'platforms/qwindows.dll')) } | ConvertTo-Json | Set-Content (Join-Path $report 'metadata.json')
           $script:results = [Collections.Generic.List[object]]::new()
           function Invoke-Probe([string]$Name, [string[]]$ArgumentList, [int]$TimeoutMs = 30000) {
-            $out = Join-Path $report "$Name.stdout.log"
-            $err = Join-Path $report "$Name.stderr.log"
-            $p = Start-Process -FilePath $exe -ArgumentList $ArgumentList -WorkingDirectory $payload -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            $p = Start-Process -FilePath $exe -ArgumentList $ArgumentList -WorkingDirectory $payload -PassThru -RedirectStandardOutput (Join-Path $report "$Name.stdout.log") -RedirectStandardError (Join-Path $report "$Name.stderr.log")
             $finished = $p.WaitForExit($TimeoutMs)
-            if (-not $finished) { $p.Kill($true); $p.WaitForExit() }
+            if (-not $finished) { $p.Kill($true); if (-not $p.WaitForExit(5000)) { throw "Probe cleanup timed out: $Name" } }
             $p.Refresh()
             $entry = [ordered]@{ name = $Name; timed_out = -not $finished; exit_code = $p.ExitCode }
             $script:results.Add($entry)
             Write-Output ($entry | ConvertTo-Json -Compress)
-            return $entry
           }
-          $null = Invoke-Probe 'version' @('--version') 15000
-          $null = Invoke-Probe 'window-smoke' @('--fixture', '--no-discovery', '--window-smoke-test') 35000
-          $null = Invoke-Probe 'device-page' @('--fixture', '--no-discovery', '--device-ui-smoke-test') 35000
-          $instance = 'win126-probe'
           $primary = $null
+          $instance = 'win126-green'
           try {
+            Invoke-Probe 'version' @('--version') 15000
+            Invoke-Probe 'window-smoke' @('--fixture', '--no-discovery', '--window-smoke-test') 60000
+            Invoke-Probe 'device-page' @('--fixture', '--no-discovery', '--device-ui-smoke-test') 60000
             $primary = Start-Process -FilePath $exe -ArgumentList @('--fixture', '--no-discovery', '--instance', $instance) -WorkingDirectory $payload -PassThru -RedirectStandardOutput (Join-Path $report 'primary.stdout.log') -RedirectStandardError (Join-Path $report 'primary.stderr.log')
             $earlyExit = $primary.WaitForExit(8000)
             $primary.Refresh()
             $visible = -not $earlyExit -and $primary.MainWindowHandle -ne [IntPtr]::Zero
-            $script:results.Add([ordered]@{ name = 'normal-launch'; exited_early = $earlyExit; window_handle_present = $visible; exit_code = if ($earlyExit) { $primary.ExitCode } else { $null } })
-            $null = Invoke-Probe 'window-status' @('--instance', $instance, '--window-status') 15000
-            if (-not $earlyExit) {
-              $null = Invoke-Probe 'quit' @('--instance', $instance, '--quit') 25000
-              $null = $primary.WaitForExit(5000)
-            }
+            $script:results.Add([ordered]@{ name = 'normal-launch'; exited_early = $earlyExit; window_handle_present = $visible; exit_code = $(if ($earlyExit) { $primary.ExitCode } else { $null }) })
+            Invoke-Probe 'window-status' @('--instance', $instance, '--window-status') 15000
+            Invoke-Probe 'quit' @('--instance', $instance, '--quit') 25000
+            $null = $primary.WaitForExit(5000)
           } finally {
-            if ($null -ne $primary -and -not $primary.HasExited) { $primary.Kill($true); $primary.WaitForExit() }
-            $script:results | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 (Join-Path $report 'results.json')
+            if ($null -ne $primary -and -not $primary.HasExited) { $primary.Kill($true); if (-not $primary.WaitForExit(5000)) { throw "Primary cleanup timed out" } }
+            $script:results | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $report 'results.json')
           }
-          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since; Id = 1000, 1001 } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'celmux-desktop-qt|Qt6Core|Qt6Quick|qwindows' } | Select-Object TimeCreated, Id, ProviderName, Message | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $report 'crash-events.json')
-          Get-Content (Join-Path $report 'metadata.json')
           Get-Content (Join-Path $report 'results.json')
           $bad = @($script:results | Where-Object { ($_.name -ne 'normal-launch' -and ($_.timed_out -or $_.exit_code -ne 0)) -or ($_.name -eq 'normal-launch' -and -not $_.window_handle_present) })
-          if ($bad.Count -gt 0) { throw "Published startup checks failed: $($bad.name -join ', ')" }
-      - name: Preserve startup evidence
+          if ($bad.Count -gt 0) { throw "Candidate startup checks failed: $($bad.name -join ', ')" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: win126-startup-${{ matrix.os }}-${{ matrix.renderer }}
+          name: win126-green-${{ matrix.os }}-${{ matrix.renderer }}
           path: startup-report/
           if-no-files-found: error
           retention-days: 3
