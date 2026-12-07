@@ -732,23 +732,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'makensis is not on PATH' }
       - name: Install the MinGW toolchain
         shell: pwsh
-        working-directory: source
         run: |
           # The independent runtime host is a windows-gnu build, matching what
           # the release ships and what `make build-qt-windows` produces locally.
           choco install mingw --no-progress -y
           if ($LASTEXITCODE -ne 0) { throw 'MinGW installation failed' }
-          # working-directory matters: rustup installs the target into the
-          # toolchain selected by this repository's rust-toolchain.toml. Run
-          # outside the source tree it lands on the default toolchain and
-          # reports "up to date", while cargo - which does honour
-          # rust-toolchain.toml - then fails with
-          #   error[E0463]: can't find crate for `core`
-          #   the x86_64-pc-windows-gnu target may not be installed
           rustup target add x86_64-pc-windows-gnu
           if ($LASTEXITCODE -ne 0) { throw 'Rust target installation failed' }
-          rustup target list --installed
-          if ($LASTEXITCODE -ne 0) { throw 'could not list installed targets' }
       - name: Build the independent runtime host
         shell: pwsh
         working-directory: source
