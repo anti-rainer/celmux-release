@@ -586,6 +586,12 @@ jobs:
           set -euo pipefail
           {
             mkdir -p dist
+            # patchelf gives the shell its $ORIGIN/lib RUNPATH. Qt 6.9's reworked
+            # deployment stopped writing that for the executable, and without it
+            # the package loads the host's Qt and dies on a private-API symbol.
+            # deploy-qt-linux.sh fails rather than warn when this is missing.
+            sudo apt-get install -y -qq patchelf
+            patchelf --version
             cargo build -p celmux-desktop-runtime --bin celmux-desktop-host --release --locked
             QMAKE="$QMAKE" QT_VERSION_MAJOR=6 \
             cargo build -p celmux-desktop-qt --bin celmux-desktop-qt --features qt --release --locked
