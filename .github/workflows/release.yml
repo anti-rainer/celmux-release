@@ -376,6 +376,30 @@ jobs:
             install -m 0750 target/x86_64-unknown-linux-musl/release/celmux \
               dist/celmux_linux_amd64
           } 2>&1 | tee /tmp/celmux_linux_amd64.log
+      # UPX is pinned rather than taken from the runner so the compressed
+      # layout is reproducible: apt's upx-ucl and the 3.x/4.x series differ in
+      # their decompressor stub, and a stub built by a different release
+      # changes both the file size and what the kernel maps at load time.
+      # 5.3.1 is the same version `make build-amd64` uses locally.
+      - name: Pack the service binary
+        working-directory: source
+        shell: bash
+        run: |
+          set -eux
+          UPX_VERSION=5.3.1
+          curl -fsSL -o /tmp/upx.tar.xz \
+            "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz"
+          tar -xJf /tmp/upx.tar.xz -C /tmp
+          UPX_BIN="/tmp/upx-${UPX_VERSION}-amd64_linux/upx"
+          "$UPX_BIN" --version | head -1
+          before=$(stat -c %s dist/celmux_linux_amd64)
+          "$UPX_BIN" --best --lzma dist/celmux_linux_amd64
+          after=$(stat -c %s dist/celmux_linux_amd64)
+          echo "celmux_linux_amd64: ${before} -> ${after} bytes"
+          # -t decompresses the whole thing and compares it to the original;
+          # a stub that survives `--best --lzma` but cannot round-trip is worse
+          # than no compression at all.
+          "$UPX_BIN" -t dist/celmux_linux_amd64
       - name: Keep the asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -437,6 +461,26 @@ jobs:
             install -m 0750 target/aarch64-unknown-linux-musl/release/celmux \
               dist/celmux_linux_arm64
           } 2>&1 | tee /tmp/celmux_linux_arm64.log
+      # Same pinned release as the amd64 job. The runner is x86_64 and the
+      # target is arm64, which is fine - UPX ships one packer that knows every
+      # executable format it supports, and it compresses an ARM ELF just as
+      # readily as its own.
+      - name: Pack the service binary
+        working-directory: source
+        shell: bash
+        run: |
+          set -eux
+          UPX_VERSION=5.3.1
+          curl -fsSL -o /tmp/upx.tar.xz \
+            "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz"
+          tar -xJf /tmp/upx.tar.xz -C /tmp
+          UPX_BIN="/tmp/upx-${UPX_VERSION}-amd64_linux/upx"
+          "$UPX_BIN" --version | head -1
+          before=$(stat -c %s dist/celmux_linux_arm64)
+          "$UPX_BIN" --best --lzma dist/celmux_linux_arm64
+          after=$(stat -c %s dist/celmux_linux_arm64)
+          echo "celmux_linux_arm64: ${before} -> ${after} bytes"
+          "$UPX_BIN" -t dist/celmux_linux_arm64
       - name: Keep the asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
