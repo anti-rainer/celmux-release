@@ -598,9 +598,16 @@ jobs:
             QMAKE="$QMAKE" VERSION="$CELMUX_BUILD_TAG" \
             sh packaging/desktop/qt/build-deb.sh \
               target/release/celmux-desktop-qt target/release/celmux-desktop-host
-            # One fixed asset name; the version stays inside the package.
-            install -m 0644 dist/celmux-desktop_*.deb \
+            # build-deb.sh writes two packages: the versioned one a person
+            # installs by hand, and an unversioned copy named
+            # celmux-desktop_linux_<arch>.deb that the desktop updater looks up
+            # by name (crates/celmux/app/src/updater.rs, platform_asset_name).
+            # So match the release copy explicitly - a `celmux-desktop_*.deb`
+            # glob matches both, and `install` then treats the target as a
+            # directory and fails with "No such file or directory".
+            install -m 0644 dist/celmux-desktop_linux_amd64.deb \
               dist/celmux_linux_amd64_desktop.deb
+            test -s dist/celmux_linux_amd64_desktop.deb
           } 2>&1 | tee /tmp/celmux_linux_amd64_desktop.deb.log
       - name: Verify the deployed Linux Qt package
         working-directory: source
