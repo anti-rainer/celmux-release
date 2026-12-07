@@ -658,13 +658,7 @@ jobs:
 
   win-amd64-desktop:
     name: celmux_win_amd64_desktop.exe
-    # Not needs: qt-windows-backend. That job cross-builds the runtime host on
-    # Linux in about six minutes, and waiting for it delayed this job - the
-    # longest one in the run - by exactly that much with nothing to do. The host
-    # is a small Rust binary; building it here costs a MinGW install plus a
-    # compile, and starts as soon as `plan` is done. The backend job stays as a
-    # release asset in its own right.
-    needs: [plan]
+    needs: [plan, qt-windows-backend]
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -730,23 +724,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
           makensis -VERSION
           if ($LASTEXITCODE -ne 0) { throw 'makensis is not on PATH' }
-      - name: Install the MinGW toolchain
-        shell: pwsh
-        run: |
-          # The independent runtime host is a windows-gnu build, matching what
-          # the release ships and what `make build-qt-windows` produces locally.
-          choco install mingw --no-progress -y
-          if ($LASTEXITCODE -ne 0) { throw 'MinGW installation failed' }
-          rustup target add x86_64-pc-windows-gnu
-          if ($LASTEXITCODE -ne 0) { throw 'Rust target installation failed' }
-      - name: Build the independent runtime host
-        shell: pwsh
-        working-directory: source
-        run: |
-          cargo build -p celmux-desktop-runtime --bin celmux-desktop-host --release --locked --target x86_64-pc-windows-gnu
-          if ($LASTEXITCODE -ne 0) { throw 'runtime host build failed' }
-          New-Item -ItemType Directory -Force -Path dist/backend | Out-Null
-          Copy-Item -LiteralPath target/x86_64-pc-windows-gnu/release/celmux-desktop-host.exe -Destination dist/backend/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: celmux-qt-windows-backend
+          path: source/dist/backend
       - name: Build and deploy the Windows Qt bundle
         shell: pwsh
         working-directory: source
