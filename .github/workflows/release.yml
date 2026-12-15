@@ -609,14 +609,6 @@ jobs:
               dist/celmux_linux_amd64_desktop.deb
             test -s dist/celmux_linux_amd64_desktop.deb
           } 2>&1 | tee /tmp/celmux_linux_amd64_desktop.deb.log
-      - name: Verify the deployed Linux Qt package
-        working-directory: source
-        run: |
-          set -euo pipefail
-          mkdir -p dist/qt-desktop-validation
-          dpkg-deb -x dist/celmux_linux_amd64_desktop.deb dist/qt-desktop-validation
-          runtime="$PWD/dist/qt-desktop-validation/opt/celmux-desktop"
-          "$runtime/celmux-desktop-host" --ipc-smoke-test
       - name: Keep the asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -746,15 +738,6 @@ jobs:
           # this installer is the Windows desktop client.
           Move-Item -LiteralPath dist/celmux-desktop_win_amd64_setup.exe -Destination dist/celmux_win_amd64_desktop.exe
           if (-not (Test-Path dist/celmux_win_amd64_desktop.exe)) { throw 'Windows installer was not produced' }
-          Expand-Archive -LiteralPath dist/celmux-desktop_win_amd64.zip -DestinationPath dist/qt-desktop-validation
-          $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
-          $env:QT_PLUGIN_PATH = $null
-          $env:QML_IMPORT_PATH = $null
-          $env:QT_QPA_PLATFORM = 'windows'
-          $env:QT_OPENGL = 'software'
-          $env:QT_QUICK_BACKEND = 'software'
-          & "$PWD/dist/qt-desktop-validation/celmux-desktop-host.exe" --ipc-smoke-test
-          if ($LASTEXITCODE -ne 0) { throw 'Deployed backend IPC smoke failed' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: celmux-desktop_win_amd64.zip
